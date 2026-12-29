@@ -37,7 +37,6 @@ def run(model, tokens, device, text, width, height, seconds, fps, steps, seed, *
     attention, loader = _load_hmai()
     if not _LOCK.acquire(blocking=False):
         raise RuntimeError("Another HmAI MAGI-2 sampler is already running.")
-    failed = True
     try:
         # hmai picks SageAttention on first use and remembers it. A stored None selects the stock attention.
         if model["attention"] == "pytorch":
@@ -56,10 +55,8 @@ def run(model, tokens, device, text, width, height, seconds, fps, steps, seed, *
         session = _KEPT["session"]
         limits = {k: v for k, v in (("ram_gib", model["ram_gb"]), ("vram_gib", model["vram_gb"])) if v >= 0}
         swap = loader.plan(tokens, device, session, **limits)
-        out = sample(model["root"], swap, text, width, height, seconds, fps, steps, seed, device,
-                     files=model["files"], session=session, **kw)
-        failed = False
-        return out
+        return sample(model["root"], swap, text, width, height, seconds, fps, steps, seed, device,
+                      files=model["files"], session=session, **kw)
     except torch.cuda.OutOfMemoryError as e:
         release()
         raise RuntimeError("MAGI-2 ran out of VRAM. Use a smaller or shorter clip, or lower vram_gb in "
@@ -70,7 +67,7 @@ def run(model, tokens, device, text, width, height, seconds, fps, steps, seed, *
                            "HmAI MAGI-2 Load Model.") from e
     finally:
         try:
-            if not model["keep_in_ram"] or (failed and _KEPT["session"] is None):
+            if not model["keep_in_ram"]:
                 release()
             mm.soft_empty_cache()
         finally:
