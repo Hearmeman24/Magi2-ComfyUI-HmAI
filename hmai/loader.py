@@ -28,6 +28,7 @@ LAYER = 6 * GIB + 72 * (1 << 20)  # one layer's experts with their scales
 DENSE = 8.6 * GIB                 # all other weights
 BATCH = 128                       # experts per slot
 SLOT = LAYER // 32
+SLOTS, FEW = 32, 4                # slots of the ring: a whole layer, and the fewest that keep the copies ahead
 PAGE, CHUNK = 4096, 1 << 26       # reads that skip the file cache need whole pages
 
 
@@ -48,11 +49,16 @@ def plan(tokens, device, session=None, *, ram_gib=None, vram_gib=None):
     """Budgets for the experts. RAM beyond what VRAM leaves over keeps copies of the VRAM layers, so the next run starts at once."""
     kept = len(session.ram) * LAYER if session else 0
     ram = free_ram() + kept - 16 * GIB
-    vram = w._cuda_headroom(torch.device(device)) - DENSE - 32 * SLOT - (4 + tokens * .00015) * GIB
-    ram, vram = (max(0, min(have, have if want is None else want * GIB)) for have, want in ((ram, ram_gib), (vram, vram_gib)))
-    n_ram, n_vram = min(36, int(ram // LAYER)), min(36, int(vram // LAYER))
+    vram = w._cuda_headroom(torch.device(device)) - DENSE - (3.5 + tokens * .00014) * GIB  # working memory, measured
+    slots = max(FEW, min(SLOTS, int(vram // SLOT)))
+    count = lambda have, want: max(0, min(36, int(min(have, have if want is None else want * GIB) // LAYER)))
+    n_ram, n_vram = count(ram, ram_gib), count(vram - slots * SLOT, vram_gib)
     if n_ram + n_vram < 36:
         n_ram = max(0, n_ram - Disk.BLOCKS)
+        if n_ram + n_vram < 28:  # so many layers from disk set the pace, whatever the ring does
+            slots, n_vram = FEW, count(vram - FEW * SLOT, vram_gib)
+    if session is not None:
+        session.slots = slots
     log.info("MAGI-2 experts: %d of 36 layers in VRAM, %d in RAM, %d read from disk in every step", n_vram, n_ram, max(0, 36 - n_ram - n_vram))
     return w.Swap(BATCH, 4096, True, True, n_ram * LAYER / GIB, n_vram * LAYER / GIB)
 
@@ -150,7 +156,7 @@ class Session:
     """Expert weights that stay in RAM between runs. Keep one per loaded model and call release() to free the RAM."""
 
     def __init__(self):
-        self._lock, self.key, self.ram = Lock(), None, {}
+        self._lock, self.key, self.ram, self.slots = Lock(), None, {}, SLOTS
 
     def retained_gib(self, device=None):
         return len(self.ram) * LAYER / GIB, 0
@@ -207,7 +213,8 @@ class Ring:
         self.order = [(l, b) for l in sorted(src) for b in range(4096 // BATCH)]
         self.n = min(slots, len(self.order))
         first = src[self.order[0][0]]
-        self.slot = [[torch.empty((BATCH, *t.shape[1:]), dtype=t.dtype, device=dev) for t in first] for _ in range(self.n)]
+        with torch.cuda.stream(self.copy):  # memory of its own, see Model.stay
+            self.slot = [[torch.empty((BATCH, *t.shape[1:]), dtype=t.dtype, device=dev) for t in first] for _ in range(self.n)]
         # The slots are recycled memory: queued work may still use its old contents, and the copy stream does not wait for that.
         torch.cuda.synchronize(dev)
         self.ready, self.head, self.tail = [None] * self.n, 0, 0
@@ -301,9 +308,9 @@ class Direct:
 
 
 class Model(st.StreamingTransformer):
-    def __init__(self, session, root, swap, device, on_layer, interrupt, cfg, *, files, slots=32):
+    def __init__(self, session, root, swap, device, on_layer, interrupt, cfg, *, files):
         super().__init__(root, replace(swap, ram_cache_gb=0, vram_cache_gb=0, experts_per_batch=BATCH), device, on_layer, interrupt, cfg, files=files)
-        self.session, self.slots, self.layers, self.ring, self.disk, self.pending = session, slots, {}, None, None, {}
+        self.session, self.layers, self.ring, self.disk, self.pending = session, {}, None, None, {}
         self.eng = kn.Fused(mode="int8", predecode=True, half=True, rows=65536, fused_route=True)
         self.dense = dense.Glue(keep16=("split",))
         self.dense.st = st
@@ -320,6 +327,9 @@ class Model(st.StreamingTransformer):
             block, parts = session.ram.pop(i)
             parts.clear()
             block.free()
+        # PyTorch keeps a memory pool per stream. What stays on the GPU is allocated under this one: loaded between the working
+        # buffers, it would leave gaps of several GiB. All work still runs on the default stream.
+        self.stay = torch.cuda.Stream(device)
         self.loader = ThreadPoolExecutor(1)
         for i in sorted(self.in_ram - set(session.ram)):
             self.pending[i] = self.loader.submit(session.load, files[i + 1], i)
@@ -338,7 +348,7 @@ class Model(st.StreamingTransformer):
 
     def _arm(self):
         if self.streamed:
-            self.ring = Ring({i: self.session.ram[i][1] for i in self.streamed}, self._device, self.slots)
+            self.ring = Ring({i: self.session.ram[i][1] for i in self.streamed}, self._device, self.session.slots)
 
     def close(self):
         for f in (*self.pending.values(), *self.small.values()):
@@ -361,10 +371,15 @@ class Model(st.StreamingTransformer):
         with safe_open(path, framework="pt", device="cpu") as f:
             with torch.device("meta"):
                 layer = m.TransformerLayer(self.cfg, i)
-            st._load(f, layer, f"block.layers.{i}.", self._device, None, source=path)
+            st._load(f, layer, f"block.layers.{i}.", "cpu", None, source=path)
+        for branch in (layer.mhc_attn, layer.mhc_mlp):
+            branch.parts = self._keep(dense.split_head(branch.proj))
+            del branch.proj.weight
+        for t in chain(layer.parameters(), layer.buffers()):
+            t.data, = self._keep([t.data])
         for mod in layer.modules():
             if isinstance(mod, st.Projector):
-                mod.matrix.parts = [p.to(self._device) for p in mod.matrix.parts]
+                mod.matrix.parts = self._keep(mod.matrix.parts)
         return layer
 
     def _load_layer(self, i, path):
@@ -372,13 +387,18 @@ class Model(st.StreamingTransformer):
         if i in self.in_ram:
             job = self.pending.pop(i, None)
             parts = job.result() if job else self.session.ram[i][1]
-            self._put(layer, [p.to(self._device, non_blocking=True) for p in parts] if i in self.in_vram else parts)
+            self._put(layer, self._keep(parts) if i in self.in_vram else parts)
         elif i in self.in_vram:
             reader = self.disk.reader(i)
-            self._put(layer, [p.to(self._device, non_blocking=True) for p in reader.parts])
+            self._put(layer, self._keep(reader.parts))
             reader.done()
         self.layers[i] = layer
         return layer
+
+    def _keep(self, parts):
+        with torch.cuda.stream(self.stay):
+            new = [torch.empty_like(p, device=self._device) for p in parts]
+        return [d.copy_(p, non_blocking=True) for d, p in zip(new, parts)]
 
     @staticmethod
     def _put(layer, parts):
@@ -386,6 +406,8 @@ class Model(st.StreamingTransformer):
         moe.source_W_gate_up.parts, moe.source_W_down.parts = parts[:2], parts[2:]
 
     def _run_layers(self, hidden, rope, ctx):
+        with torch.cuda.stream(self.stay):
+            self.eng.reserve(self._device, len(hidden), BATCH)
         for i, path in enumerate(self.files[1:]):
             layer = self.layers.get(i) or self._load_layer(i, path)
             s = hidden.view(len(hidden), layer.n, -1)
@@ -402,12 +424,12 @@ class Model(st.StreamingTransformer):
             self._arm()
 
     def _mlp(self, i, module, x, ctx):
-        def routed(moe, src, job):
+        def routed(moe, job):
             if i in self.on_disk:
                 reader = self.disk.reader(i)
             elif i in self.streamed and self.ring is not None:
                 reader = self.ring.reader(i)
             else:
                 reader = Direct([*moe.source_W_gate_up.parts, *moe.source_W_down.parts], x.device)
-            return kn.finish(self.eng, moe, self.options, self.interrupt, reader, job, torch.empty_like(src))
+            return kn.finish(self.eng, moe, self.options, self.interrupt, reader, job, x.new_empty(len(x), moe.num_heads, moe.d_head))
         return self.dense.mlp(self.eng, routed, module, x, ctx)

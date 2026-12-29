@@ -19,7 +19,7 @@ INT4-ConvRot weights, 5 s clips with sound, measured in ComfyUI. Seconds per ste
 
 \* Same code, measured outside ComfyUI.
 
-A 16-step 480p clip takes 105 s, or 145 s in a fresh ComfyUI.
+A 16-step 480p clip takes 105 s, or 145 s in a fresh ComfyUI. On an RTX 5090 with 64 GB of RAM it takes 8 minutes.
 
 Quality is the same: on identical inputs, one step differs from full 16-bit math by 3.3% (video) and 2.5% (sound). For the older code it is 3.4% and 2.5%.
 
@@ -31,13 +31,15 @@ What makes it faster:
 
 ## Memory
 
-The experts are 219 GiB. They fill free VRAM first, then RAM. What is left is read from disk in every step, so RAM decides the speed:
+The experts are 219 GiB. They fill free VRAM first, then RAM. What is left is read from disk in every step, so RAM decides the speed. Seconds per step:
 
-| Card | RAM | VRAM used | Seconds per step, 480p |
-| --- | ---: | ---: | ---: |
-| RTX PRO 6000 | 192 GB or more | 87 GB | 6.0 |
-| RTX PRO 6000 limited to 32 GB of VRAM | 256 GB | 26 GB | 6.0 |
-| RTX 5090 | 64 GB, 7 GB/s SSD | 29 GB | 27 |
+| Card | RAM | VRAM used | 848 x 480, 12.5 fps | 896 x 512, 25 fps | 1280 x 720, 25 fps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RTX PRO 6000 | 192 GB or more | 92 GB | 6.0 | 15.8 | 43 |
+| RTX 5090 on PCIe 5.0 x8 | 256 GB \* | 29 GB | 8.7 | 17 | 47 |
+| RTX 5090 | 64 GB, 7 GB/s SSD | 29 GB | 27 | 28 | 53 |
+
+\* Simulated on a machine with less RAM: several layers shared the same weights.
 
 ## Install
 
@@ -73,6 +75,7 @@ Restart ComfyUI and open a workflow from [`example_workflows`](example_workflows
 ## Limits
 
 - Only the INT4-ConvRot weights are supported.
+- 5 s is the longest clip tested. At 1280 x 720, 25 fps, it needs 28 GB of free VRAM.
 - The weights stay in RAM between clips. ComfyUI's **Unload Models** button releases them, and so does turning off `keep_in_ram` in **Load Model**, after each clip.
 - Memory settings are automatic. `vram_gb` and `ram_gb` in **Load Model** override them.
 

@@ -1,7 +1,7 @@
 [project]
 name = "magi2-comfyui-hmai"
 description = "Fast MAGI-2 (482B mixture-of-experts) video with sound on one GPU: INT4-ConvRot weights, custom Triton kernels and a pinned-RAM loader. Non-commercial license."
-version = "0.1.1"
+version = "0.1.2"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [

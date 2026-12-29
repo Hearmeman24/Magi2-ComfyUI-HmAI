@@ -428,6 +428,13 @@ class Fused:
             self.banks, self.used, self.turn, self.sync = [{}, {}], [[], []], 0, [[] for _ in self.slots]
             self.summed = [None] * len(self.slots)
 
+    def reserve(self, dev, tokens, batch):
+        """Allocate everything that stays between steps."""
+        self.buffers(dev, tokens)
+        for b in range(2):
+            for name, dim, dt in (("gate", (4096, 512), DT[self.mode]), ("gsc", (4096,), torch.float32), ("down", (512, 2048), DT[self.mode2]), ("dsc", (512,), torch.float32)):
+                self._bank(b, name, (batch, *dim), dt, dev)
+
     def prepare(self, x):
         """Rotate (and quantize) every head's input once per token, before top-8 copies it. x: BF16 [S, H*512]."""
         S, N = x.shape

@@ -170,6 +170,13 @@ def _dense(A, SA, W, SW, Tiles, t0, Out, n0, C, K: tl.constexpr, D: tl.constexpr
     tl.store(p, y.to(tl.bfloat16), mask=live)
 
 
+def split_head(proj):
+    """An FP32 mHC weight as the sum of two BF16 ones: [weight set, 32 rows (24 used), n*C] twice."""
+    f = F.pad(proj.weight.view(proj.num_modality, 24, -1), (0, 0, 0, 8))
+    hi = f.bfloat16()
+    return hi.contiguous(), (f - hi.float()).bfloat16().contiguous()
+
+
 class Glue:
     def __init__(self, bm=128, bn=128, bk=64, warps=8, stages=3, ffn_rows=1 << 16, exact=False, ffn=None, keep16=(), cache=32 << 20):
         self.bm, self.bn, self.bk, self.warps, self.stages, self.ffn_rows = bm, bn, bk, warps, stages, ffn_rows
@@ -310,11 +317,7 @@ class Glue:
         T, n, C = s.shape
         assert n == 4 and s.dtype == torch.bfloat16 and s.is_contiguous()
         head = torch.empty((T, 24), dtype=torch.float32, device=s.device)
-        w = getattr(branch, "_parts", None)
-        if w is None:  # [weight set, 32 rows (24 used), n*C] twice: the BF16 head and the BF16 rest of the FP32 weight
-            f = F.pad(branch.proj.weight.view(branch.proj.num_modality, 24, n * C), (0, 0, 0, 8))
-            hi = f.bfloat16()
-            w = branch._parts = hi.contiguous(), (f - hi.float()).bfloat16().contiguous()
+        w = branch.parts
         self.spread(sizes, lambda a, b, kind, mode: _mhc_head[(triton.cdiv(b - a, 64),)](
             s, w[0][kind if len(w[0]) > 1 else 0], w[1][kind if len(w[0]) > 1 else 0], branch.bias, head, a, b, n * C, 24, 64, 32, 128, num_warps=4, num_stages=3))
         post, res, x = s.new_empty(T, 4), s.new_empty(T, 4, 4), s.new_empty(T, C)
@@ -364,7 +367,7 @@ class Glue:
         return A
 
     def mlp(self, eng, routed, module, x, ctx):
-        """routed(moe, src, job) runs the experts for a job that kernels.begin queued."""
+        """Overwrites x. routed(moe, job) runs the experts for a job that kernels.begin queued."""
         sizes, split = ctx.sizes, hasattr(module, "moe_mlp")
         k16 = "split" in self.keep16 and split
         A = self.norm_rotate(x, module.pre_norm, sizes, both=k16)
@@ -374,7 +377,10 @@ class Glue:
         E, H, d = moe.num_experts, moe.num_heads, moe.d_head
         src = self.project(module.split_linear, A, sizes, x.new_empty(len(x), H * d), exact=k16).view(len(x), H, d)
         job = kn.begin(eng, moe, src, moe.router.weight.view(H, E, d), moe.router.expert_bias.view(H, E))
-        out = self.ffn(module.shared_gate_up_proj, module.shared_down_proj, A, sizes, torch.empty_like(x))
-        self.ffn(module.modality_gate_up_proj, module.modality_down_proj, A, sizes, out, add=True)
+        del src  # at 720p every buffer that lives longer than needed costs 1 to 2 GiB
+        self.ffn(module.shared_gate_up_proj, module.shared_down_proj, A, sizes, x)
+        self.ffn(module.modality_gate_up_proj, module.modality_down_proj, A, sizes, x, add=True)
         del A
-        return self.project(module.merge_linear, self.rotate(routed(moe, src, job), sizes), sizes, out, add=True)
+        y = routed(moe, job)
+        del job
+        return self.project(module.merge_linear, self.rotate(y, sizes), sizes, x, add=True)
