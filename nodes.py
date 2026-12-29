@@ -314,7 +314,8 @@ class HmAIMagi2Sampler:
             **_dimensions(),
             "seconds": ("FLOAT", {"default": 5.0, "min": 0.1, "max": 30.0, "step": 0.1,
                 "tooltip": "Rounds up to the nearest supported frame count."}),
-            "fps": ("FLOAT", {"default": 12.5, "min": 12.5, "max": 25.0, "step": 12.5, "round": 0.1}),
+            # A list, not a FLOAT box: ComfyUI shows a FLOAT with step 12.5 without decimals and rounds 12.5 to 13.
+            "fps": ([12.5, 25.0], {"default": 12.5, "tooltip": "MAGI-2 makes clips at 12.5 or 25 frames per second."}),
             "steps": ("INT", {"default": 16, "min": 1, "max": 100}),
             "seed": ("INT", {"default": 42, "min": 0, "max": 0xffffffffffffffff, "control_after_generate": True}),
         }, "optional": {
@@ -324,7 +325,7 @@ class HmAIMagi2Sampler:
 
     @classmethod
     def VALIDATE_INPUTS(cls, width=None, height=None, fps=None):
-        if fps is not None and fps not in (12.5, 25.0):
+        if fps is not None and float(fps) not in (12.5, 25.0):
             return "Choose 12.5 or 25 fps."
         return _check_dimensions(width, height)
 
@@ -334,6 +335,7 @@ class HmAIMagi2Sampler:
         from .backend.sampler import lengths
         from . import engine
 
+        fps = float(fps)
         if fps not in (12.5, 25.0):
             raise ValueError("Choose 12.5 or 25 fps.")
         frame, frame_key = first_frame or (None, "")
