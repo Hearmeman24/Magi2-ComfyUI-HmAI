@@ -1,8 +1,8 @@
 {
  "id": "9ee709b0-52f4-54ec-a8f4-2a73d285c117",
  "revision": 0,
- "last_node_id": 9,
- "last_link_id": 13,
+ "last_node_id": 8,
+ "last_link_id": 9,
  "nodes": [
   {
    "id": 1,
@@ -138,22 +138,6 @@
      "name": "image",
      "type": "IMAGE",
      "link": 3
-    },
-    {
-     "name": "width",
-     "type": "INT",
-     "widget": {
-      "name": "width"
-     },
-     "link": 12
-    },
-    {
-     "name": "height",
-     "type": "INT",
-     "widget": {
-      "name": "height"
-     },
-     "link": 13
     }
    ],
    "outputs": [
@@ -211,22 +195,6 @@
      "type": "HMAI_MAGI2_REFS",
      "link": null,
      "shape": 7
-    },
-    {
-     "name": "width",
-     "type": "INT",
-     "widget": {
-      "name": "width"
-     },
-     "link": 10
-    },
-    {
-     "name": "height",
-     "type": "INT",
-     "widget": {
-      "name": "height"
-     },
-     "link": 11
     }
    ],
    "outputs": [
@@ -395,49 +363,6 @@
     "auto",
     "auto"
    ]
-  },
-  {
-   "id": 9,
-   "type": "HmAIMagi2Size",
-   "pos": [
-    400,
-    460
-   ],
-   "size": [
-    320,
-    120
-   ],
-   "flags": {},
-   "order": 0,
-   "mode": 0,
-   "inputs": [],
-   "outputs": [
-    {
-     "name": "width",
-     "type": "INT",
-     "slot_index": 0,
-     "links": [
-      10,
-      12
-     ]
-    },
-    {
-     "name": "height",
-     "type": "INT",
-     "slot_index": 1,
-     "links": [
-      11,
-      13
-     ]
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "HmAIMagi2Size"
-   },
-   "widgets_values": [
-    "480p",
-    "16:9"
-   ]
   }
  ],
  "links": [
@@ -512,38 +437,6 @@
    7,
    0,
    "VIDEO"
-  ],
-  [
-   10,
-   9,
-   0,
-   4,
-   4,
-   "INT"
-  ],
-  [
-   11,
-   9,
-   1,
-   4,
-   5,
-   "INT"
-  ],
-  [
-   12,
-   9,
-   0,
-   8,
-   1,
-   "INT"
-  ],
-  [
-   13,
-   9,
-   1,
-   8,
-   2,
-   "INT"
   ]
  ],
  "groups": [],

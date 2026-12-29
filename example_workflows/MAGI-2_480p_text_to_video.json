@@ -1,8 +1,8 @@
 {
  "id": "c7da8930-ff03-55c3-8038-6b8d6f02c029",
  "revision": 0,
- "last_node_id": 9,
- "last_link_id": 9,
+ "last_node_id": 8,
+ "last_link_id": 7,
  "nodes": [
   {
    "id": 1,
@@ -116,22 +116,6 @@
      "type": "HMAI_MAGI2_REFS",
      "link": null,
      "shape": 7
-    },
-    {
-     "name": "width",
-     "type": "INT",
-     "widget": {
-      "name": "width"
-     },
-     "link": 8
-    },
-    {
-     "name": "height",
-     "type": "INT",
-     "widget": {
-      "name": "height"
-     },
-     "link": 9
     }
    ],
    "outputs": [
@@ -300,47 +284,6 @@
     "auto",
     "auto"
    ]
-  },
-  {
-   "id": 9,
-   "type": "HmAIMagi2Size",
-   "pos": [
-    400,
-    460
-   ],
-   "size": [
-    320,
-    120
-   ],
-   "flags": {},
-   "order": 0,
-   "mode": 0,
-   "inputs": [],
-   "outputs": [
-    {
-     "name": "width",
-     "type": "INT",
-     "slot_index": 0,
-     "links": [
-      8
-     ]
-    },
-    {
-     "name": "height",
-     "type": "INT",
-     "slot_index": 1,
-     "links": [
-      9
-     ]
-    }
-   ],
-   "properties": {
-    "Node name for S&R": "HmAIMagi2Size"
-   },
-   "widgets_values": [
-    "480p",
-    "16:9"
-   ]
   }
  ],
  "links": [
@@ -399,22 +342,6 @@
    7,
    0,
    "VIDEO"
-  ],
-  [
-   8,
-   9,
-   0,
-   4,
-   4,
-   "INT"
-  ],
-  [
-   9,
-   9,
-   1,
-   4,
-   5,
-   "INT"
   ]
  ],
  "groups": [],
