@@ -4,6 +4,8 @@ Runs [MAGI-2](https://huggingface.co/sand-ai/MAGI-2), Sand AI's 482B audio-video
 
 > **Non-commercial use only.** This pack is modified from MAGI-2 and is released under the [MAGI Model Community License v1.0](LICENSE), including its Acceptable Use Policy. The model files have the same license.
 
+![Leopard clip, 848 x 480, 16 steps, made with this pack](https://raw.githubusercontent.com/Hearmeman24/Magi2-ComfyUI-HmAI/main/assets/leopard.webp)
+
 ## Speed
 
 RTX PRO 6000 Blackwell (96 GB), INT4-ConvRot, 848 x 480, 5 s at 12.5 fps, inside ComfyUI:
@@ -11,7 +13,9 @@ RTX PRO 6000 Blackwell (96 GB), INT4-ConvRot, 848 x 480, 5 s at 12.5 fps, inside
 | | Seconds per step |
 | --- | ---: |
 | ComfyUI-MAGI2Wrapper + PRO 6000 patch + SageAttention | 13.7 |
-| **This pack** | TBD |
+| **This pack** | **6.0** |
+
+A full 16-step clip took 104 s with the weights already in RAM and 186 s in a fresh ComfyUI. Sampling peaked at 23 GB of VRAM and kept 219 GiB of weights in RAM (tested in a container with 264 GiB).
 
 ## Install
 
@@ -47,7 +51,8 @@ Restart ComfyUI and open a workflow from [`example_workflows`](example_workflows
 ## Limits
 
 - Only the INT4-ConvRot weights are supported.
-- The weights stay in RAM between clips. Turn off `keep_in_ram` in **Load Model** to release them after each clip.
+- Plan for about 256 GB of RAM or more. What does not fit in RAM or VRAM is read from disk at every step, which is slower (not measured).
+- The weights stay in RAM between clips. ComfyUI's **Unload Models** button releases them, and so does turning off `keep_in_ram` in **Load Model**, after each clip.
 - Memory settings are automatic. `vram_gb` and `ram_gb` in **Load Model** override them.
 
 ## Credits

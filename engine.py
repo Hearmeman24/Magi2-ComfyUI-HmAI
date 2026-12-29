@@ -15,6 +15,26 @@ def release():
         session.release()
 
 
+def _hook_free_button():
+    """ComfyUI's "Unload Models" button and its out-of-memory cleanup also give back our RAM."""
+    from comfy import model_management as mm
+
+    old = mm.unload_all_models
+    if getattr(old, "_hmai_magi2", False):
+        return
+
+    def unload_all_models(*args, **kwargs):
+        if _LOCK.acquire(blocking=False):  # never while a clip is being sampled
+            try:
+                release()
+            finally:
+                _LOCK.release()
+        return old(*args, **kwargs)
+
+    unload_all_models._hmai_magi2 = True
+    mm.unload_all_models = unload_all_models
+
+
 def _load_hmai():
     if not sys.platform.startswith("linux"):
         log.warning("HmAI MAGI-2 was only tested on Linux.")
@@ -35,6 +55,7 @@ def run(model, tokens, device, text, width, height, seconds, fps, steps, seed, *
     if device.type != "cuda":
         raise RuntimeError("HmAI MAGI-2 needs an NVIDIA GPU with CUDA.")
     attention, loader = _load_hmai()
+    _hook_free_button()
     if not _LOCK.acquire(blocking=False):
         raise RuntimeError("Another HmAI MAGI-2 sampler is already running.")
     try:
