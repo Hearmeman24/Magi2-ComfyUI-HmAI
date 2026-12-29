@@ -215,6 +215,17 @@ class HmAIMagi2TextEncode:
                             roots=_text_roots(), references=bundle),)
 
 
+def _fingerprint(*media):
+    """Mixed into the seed of clips made from pictures or sounds. With the seed of the clip a picture was cut from,
+    the starting noise would match that picture, and the last frames jump to it and burn."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    for array in media:
+        digest.update(array.tobytes())
+    return digest.hexdigest()
+
+
 class HmAIMagi2FirstFrame:
     CATEGORY = CATEGORY
     RETURN_TYPES = ("HMAI_MAGI2_FRAME",)
@@ -238,7 +249,7 @@ class HmAIMagi2FirstFrame:
         device, interrupt = _prepare(4)
         frame = encode_frame(path, image, width, height, device)
         interrupt()
-        return (frame,)
+        return ((frame, _fingerprint((image[0, :, :, :3].cpu() * 255).round().byte().numpy())),)
 
 
 class HmAIMagi2References:
@@ -283,7 +294,9 @@ class HmAIMagi2References:
         latents = encode_references(bundle, vae_path, audio_path, device, interrupt=interrupt,
                                     progress=bar.update_absolute)
         interrupt()
-        return ((bundle, latents),)
+        media = [x for g in bundle.groups
+                 for x in (g.image, g.video_frames, g.audio and g.audio.waveform.numpy()) if x is not None]
+        return ((bundle, latents, _fingerprint(*media)),)
 
 
 class HmAIMagi2Sampler:
@@ -323,11 +336,12 @@ class HmAIMagi2Sampler:
 
         if fps not in (12.5, 25.0):
             raise ValueError("Choose 12.5 or 25 fps.")
-        if first_frame is not None and tuple(first_frame.shape[-2:]) != (height // 16, width // 16):
-            h, w = first_frame.shape[-2:]
+        frame, frame_key = first_frame or (None, "")
+        _, latents, refs_key = references or (None, None, "")
+        if frame is not None and tuple(frame.shape[-2:]) != (height // 16, width // 16):
+            h, w = frame.shape[-2:]
             raise ValueError(f"First frame is {16*w} x {16*h}, sampler is {width} x {height}. "
                              "Use the same size in both nodes.")
-        latents = references[1] if references else None
         if latents is not None:
             validate_reference_latents(latents)
         t, a = lengths(seconds, fps)
@@ -337,7 +351,8 @@ class HmAIMagi2Sampler:
         bar = ProgressBar(40 * steps)
         video, audio = engine.run(
             model, tokens, device, text, width, height, seconds, fps, steps, seed,
-            first_frame=first_frame, progress=bar.update_absolute, interrupt=interrupt, references=latents)
+            first_frame=frame, progress=bar.update_absolute, interrupt=interrupt, references=latents,
+            noise_key=frame_key + refs_key)
         return ((video, audio, float(fps), model["root"] / "audio_latent_stats.safetensors"),)
 
 

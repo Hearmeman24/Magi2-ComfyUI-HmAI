@@ -1,4 +1,5 @@
 """Sand AI's MAGI-2 Euler schedules adapted for an interruptible ComfyUI sampler."""
+# Modified for Magi2-ComfyUI-HmAI, 2026: clips made from pictures or sounds draw their own noise.
 from contextlib import closing
 import hashlib
 import logging
@@ -70,7 +71,7 @@ def _prepare_refs(references, root, device):
 @torch.inference_mode()
 def sample(root, swap, text, width, height, seconds, fps, steps, seed, device,
            first_frame=None, progress=lambda done, total: None, interrupt=lambda: None,
-           *, files=None, session=None, references=None):
+           *, files=None, session=None, references=None, noise_key=""):
     """Joint audio and video denoising with optional clean first-frame and R2V reference conditioning."""
     if width % 16 or height % 16 or min(width, height) < 32 or steps < 1:
         raise ValueError("Width and height must be multiples of 16, and steps must be positive")
@@ -86,8 +87,8 @@ def sample(root, swap, text, width, height, seconds, fps, steps, seed, device,
     cfg = config()
     ec = cfg.evaluation_config
     interrupt()
-    video = _noise((48, *grid), seed, "base_video", device)
-    audio = _noise((a, 64), seed, "base_audio", device)
+    video = _noise((48, *grid), f"{seed}{noise_key}", "base_video", device)
+    audio = _noise((a, 64), f"{seed}{noise_key}", "base_audio", device)
     seq = Sequence(ec.data_proxy_config, grid=grid, fps=fps, stride=4, audio_len=a,
                    text=text.to(device), refs=refs, device=device)
     schedule = torch.linspace(1., 0., steps + 1, device="cpu")

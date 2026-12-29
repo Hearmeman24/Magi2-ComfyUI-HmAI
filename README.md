@@ -72,7 +72,6 @@ Restart ComfyUI and open a workflow from [`example_workflows`](example_workflows
 
 ## Limits
 
-- **Known problem:** with a first frame or reference images, the last few frames can jump to that image and look burnt. Cut them off for now.
 - Only the INT4-ConvRot weights are supported.
 - The weights stay in RAM between clips. ComfyUI's **Unload Models** button releases them, and so does turning off `keep_in_ram` in **Load Model**, after each clip.
 - Memory settings are automatic. `vram_gb` and `ram_gb` in **Load Model** override them.
