@@ -1,5 +1,7 @@
 # HmAI MAGI-2 for ComfyUI
 
+**Alpha, very experimental.** Expect bugs and changes.
+
 Runs [MAGI-2](https://huggingface.co/sand-ai/MAGI-2), Sand AI's 482B audio-video model, on one 96 GB GPU, with custom kernels and a loader that keeps the experts in RAM.
 
 > **Non-commercial use only.** This pack is modified from MAGI-2 and is released under the [MAGI Model Community License v1.0](LICENSE), including its Acceptable Use Policy. The model files have the same license.
@@ -50,6 +52,7 @@ Restart ComfyUI and open a workflow from [`example_workflows`](example_workflows
 
 ## Limits
 
+- **Known problem:** with a first frame or reference images, the last few frames can jump to that image and look burnt. Cut them off for now.
 - Only the INT4-ConvRot weights are supported.
 - Plan for about 256 GB of RAM or more. What does not fit in RAM or VRAM is read from disk at every step, which is slower (not measured).
 - The weights stay in RAM between clips. ComfyUI's **Unload Models** button releases them, and so does turning off `keep_in_ram` in **Load Model**, after each clip.
