@@ -2,10 +2,6 @@
 
 **Alpha, very experimental.** Expect bugs and changes.
 
-<a href="https://get.runpod.io/comfyui-all-in-one"><img src="https://raw.githubusercontent.com/Hearmeman24/Magi2-ComfyUI-HmAI/main/assets/deploy-on-runpod.png" alt="Deploy on Runpod" height="48"></a>
-
-On Runpod, open port 3000 and install the **MAGI-2 (alpha)** tile. Pick an RTX PRO 6000 with about 256 GB of RAM.
-
 Runs [MAGI-2](https://huggingface.co/sand-ai/MAGI-2), Sand AI's 482B audio-video model, on one GPU, 1.8 to 2.3 times as fast as the best code we found (December 2026).
 
 > **Non-commercial use only.** This pack is modified from MAGI-2 and is released under the [MAGI Model Community License v1.0](LICENSE), including its Acceptable Use Policy. The model files have the same license.
