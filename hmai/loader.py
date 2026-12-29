@@ -11,6 +11,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from itertools import chain, cycle
 from pathlib import Path
 from threading import Lock
 
@@ -35,7 +36,8 @@ def free_ram():
     import psutil
     free = psutil.virtual_memory().available
     try:
-        g = Path("/sys/fs/cgroup"); stat = dict(x.split() for x in (g / "memory.stat").read_text().splitlines())
+        g = Path("/sys/fs/cgroup")
+        stat = dict(x.split() for x in (g / "memory.stat").read_text().splitlines())
         free = min(free, int((g / "memory.max").read_text()) - int((g / "memory.current").read_text()) + int(stat["file"]) - int(stat["shmem"]))
     except (OSError, ValueError, KeyError):  # no limit, or not a cgroup v2 container
         pass
@@ -114,18 +116,34 @@ class Block:
 
     def free(self):
         if self.locked:
-            torch.cuda.cudart().cudaHostUnregister(self.view.data_ptr()); self.locked = False
+            torch.cuda.cudart().cudaHostUnregister(self.view.data_ptr())
+            self.locked = False
         self.view = None  # the mapping goes away with its last tensor
 
 
 def bank_specs(path, i):
-    s = os.stat(path); offsets = w._tensor_offsets(str(path), s.st_size, s.st_mtime_ns)
+    s = os.stat(path)
+    offsets = w._tensor_offsets(str(path), s.st_size, s.st_mtime_ns)
     out = []
     for name, dtype, shape in (("W_gate_up.weight", torch.int8, (4096, 4096, 256)), ("W_gate_up.weight_scale", torch.float32, (4096, 4096)),
                                ("W_down.weight", torch.int8, (4096, 512, 1024)), ("W_down.weight_scale", torch.float32, (4096, 512))):
         a, b = offsets[f"block.layers.{i}.mlp.moe_mlp.{name}"]
         out.append((a, b - a, dtype, shape))
     return out
+
+
+def read_ahead(path, i):
+    """Read everything but layer i's experts into the file cache with many threads. Page faults read it far slower."""
+    s = os.stat(path)
+    offsets = w._tensor_offsets(str(path), s.st_size, s.st_mtime_ns)
+    size = 1 << 22
+    spans = w._merge_ranges(v for k, v in offsets.items() if not k.startswith(f"block.layers.{i}.mlp.moe_mlp.W_"))
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda job: len(os.pread(fd, *job)), [(min(size, b - o), o) for a, b in spans for o in range(a, b, size)]))
+    finally:
+        os.close(fd)
 
 
 class Session:
@@ -143,14 +161,17 @@ class Session:
     def load(self, path, i):
         """Layer i's tensors in page-locked RAM."""
         if i not in self.ram:
-            specs = bank_specs(path, i); block = Block(specs)
+            specs = bank_specs(path, i)
+            block = Block(specs)
             self.ram[i] = block, block.read(path, specs)
         return self.ram[i][1]
 
     def release(self):
         for block, parts in self.ram.values():
-            parts.clear(); block.free()
-        self.ram.clear(); self.key = None
+            parts.clear()
+            block.free()
+        self.ram.clear()
+        self.key = None
 
     @contextmanager
     def open(self, root, swap, device, on_layer, interrupt, cfg, *, files):
@@ -159,7 +180,8 @@ class Session:
         try:
             key = [(str(f), os.stat(f).st_size, os.stat(f).st_mtime_ns) for f in files]
             if key != self.key:
-                self.release(); self.key = key
+                self.release()
+                self.key = key
             model = Model(self, root, swap, device, on_layer, interrupt, cfg, files=files)
             try:
                 yield model
@@ -183,7 +205,8 @@ class Ring:
     def __init__(self, src, dev, slots):
         self.dev, self.src, self.copy = dev, src, torch.cuda.Stream(dev)
         self.order = [(l, b) for l in sorted(src) for b in range(4096 // BATCH)]
-        self.n = min(slots, len(self.order)); first = src[self.order[0][0]]
+        self.n = min(slots, len(self.order))
+        first = src[self.order[0][0]]
         self.slot = [[torch.empty((BATCH, *t.shape[1:]), dtype=t.dtype, device=dev) for t in first] for _ in range(self.n)]
         # The slots are recycled memory: queued work may still use its old contents, and the copy stream does not wait for that.
         torch.cuda.synchronize(dev)
@@ -227,19 +250,21 @@ class RingReader:
 
 
 class Disk:
-    """Layers that fit neither in VRAM nor in RAM: read again in every step, ahead of time, into page-locked buffers."""
+    """Layers read ahead of time into page-locked buffers: `first` in the first step, `layers` again in every later one."""
     BLOCKS = 2
 
-    def __init__(self, files, layers, dev):
-        self.files, self.order, self.dev, self.next = files, sorted(layers), dev, 0
+    def __init__(self, files, first, layers, dev):
+        self.files, self.dev, self.todo = files, dev, chain(sorted(first), cycle(sorted(layers)))
         self.pool, self.jobs = ThreadPoolExecutor(1), deque()
-        specs = [bank_specs(files[i + 1], i) for i in self.order]
-        self.blocks = [Block(max(specs, key=lambda s: sum(x[0] % PAGE + x[1] for x in s))) for _ in range(min(self.BLOCKS, len(self.order)))]
+        specs = [bank_specs(files[i + 1], i) for i in first]
+        self.blocks = [Block(max(specs, key=lambda s: sum(x[0] % PAGE + x[1] for x in s))) for _ in range(self.BLOCKS if layers else 1)]
         for b in self.blocks:
             self._fill(b, None)
 
     def _fill(self, block, used):
-        i = self.order[self.next % len(self.order)]; self.next += 1
+        i = next(self.todo, None)
+        if i is None:
+            return
 
         def job():
             if used is not None:
@@ -280,7 +305,8 @@ class Model(st.StreamingTransformer):
         super().__init__(root, replace(swap, ram_cache_gb=0, vram_cache_gb=0, experts_per_batch=BATCH), device, on_layer, interrupt, cfg, files=files)
         self.session, self.slots, self.layers, self.ring, self.disk, self.pending = session, slots, {}, None, None, {}
         self.eng = kn.Fused(mode="int8", predecode=True, half=True, rows=65536, fused_route=True)
-        self.dense = dense.Glue(keep16=("split",)); self.dense.st = st
+        self.dense = dense.Glue(keep16=("split",))
+        self.dense.st = st
         self.core = attend(m.attention_with_sinks)
         n_ram, n_vram = (round(x * GIB / LAYER) for x in (swap.ram_cache_gb, swap.vram_cache_gb))
         moe = [i for i in range(self.cfg.num_layers) if self._is_moe(i)]
@@ -291,14 +317,20 @@ class Model(st.StreamingTransformer):
         self.in_ram = self.streamed | spread(min(n_ram - len(self.streamed), len(self.in_vram)), sorted(self.in_vram))
         self.on_disk = [i for i in rest if i not in self.streamed]
         for i in [i for i in session.ram if i not in self.in_ram]:  # a smaller limit than last time
-            block, parts = session.ram.pop(i); parts.clear(); block.free()
+            block, parts = session.ram.pop(i)
+            parts.clear()
+            block.free()
         self.loader = ThreadPoolExecutor(1)
         for i in sorted(self.in_ram - set(session.ram)):
             self.pending[i] = self.loader.submit(session.load, files[i + 1], i)
         if not self.streamed & set(self.pending):
             self._arm()
-        if self.on_disk:
-            self.disk = Disk(files, self.on_disk, self._device)
+        once = self.in_vram - self.in_ram
+        if once or self.on_disk:
+            self.disk = Disk(files, [*once, *self.on_disk], self.on_disk, self._device)
+        # The other weights are loaded a few layers ahead of the first step.
+        self.ahead = ThreadPoolExecutor(1)
+        self.small = {i: self.ahead.submit(self._load_small, i, f) for i, f in enumerate(files[1:])}
 
     def _is_moe(self, i):
         s = os.stat(self.files[i + 1])
@@ -309,17 +341,23 @@ class Model(st.StreamingTransformer):
             self.ring = Ring({i: self.session.ram[i][1] for i in self.streamed}, self._device, self.slots)
 
     def close(self):
-        for f in self.pending.values():
+        for f in (*self.pending.values(), *self.small.values()):
             f.cancel()
         self.loader.shutdown(wait=True)
+        self.ahead.shutdown(wait=True)
+        self.small.clear()
         torch.cuda.synchronize(self._device)
         if self.disk is not None:
             self.disk.close()
-        self.layers.clear(); self.ring = None; self.eng = self.dense = None
+        self.layers.clear()
+        self.ring = None
+        self.eng = self.dense = None
         super().close()
         torch.cuda.empty_cache()
 
-    def _load_layer(self, i, path):
+    def _load_small(self, i, path):
+        """Layer i on the GPU, without its experts. All copies are queued on the default stream, like the computation."""
+        read_ahead(path, i)
         with safe_open(path, framework="pt", device="cpu") as f:
             with torch.device("meta"):
                 layer = m.TransformerLayer(self.cfg, i)
@@ -327,12 +365,18 @@ class Model(st.StreamingTransformer):
         for mod in layer.modules():
             if isinstance(mod, st.Projector):
                 mod.matrix.parts = [p.to(self._device) for p in mod.matrix.parts]
+        return layer
+
+    def _load_layer(self, i, path):
+        layer = self.small.pop(i).result()
         if i in self.in_ram:
-            job = self.pending.pop(i, None); parts = job.result() if job else self.session.ram[i][1]
+            job = self.pending.pop(i, None)
+            parts = job.result() if job else self.session.ram[i][1]
             self._put(layer, [p.to(self._device, non_blocking=True) for p in parts] if i in self.in_vram else parts)
         elif i in self.in_vram:
-            specs = bank_specs(path, i); block = Block(specs)
-            self._put(layer, [p.to(self._device) for p in block.read(path, specs)]); block.free()
+            reader = self.disk.reader(i)
+            self._put(layer, [p.to(self._device, non_blocking=True) for p in reader.parts])
+            reader.done()
         self.layers[i] = layer
         return layer
 

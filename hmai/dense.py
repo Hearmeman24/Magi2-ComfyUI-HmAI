@@ -291,7 +291,8 @@ class Glue:
         total = torch.zeros((len(out), D), dtype=torch.float32, device=dev)
         hid = torch.empty((len(tab) * bm, part), dtype=torch.float16, device=dev)
         wd = torch.empty((D, part), dtype=torch.float16, device=dev)
-        flat = tab.clone(); flat[:, 2] = 0
+        flat = tab.clone()
+        flat[:, 2] = 0
         for t0, t1, e in self.runs(tab, nv, sizes, bm, gate.num_modality > 1, False):
             mode = "int8" if t0 < nv else "bf16"
             wg = torch.empty((2 * part, K), dtype=torch.int8 if mode == "int8" else torch.bfloat16, device=dev)
@@ -311,7 +312,8 @@ class Glue:
         head = torch.empty((T, 24), dtype=torch.float32, device=s.device)
         w = getattr(branch, "_parts", None)
         if w is None:  # [weight set, 32 rows (24 used), n*C] twice: the BF16 head and the BF16 rest of the FP32 weight
-            f = F.pad(branch.proj.weight.view(branch.proj.num_modality, 24, n * C), (0, 0, 0, 8)); hi = f.bfloat16()
+            f = F.pad(branch.proj.weight.view(branch.proj.num_modality, 24, n * C), (0, 0, 0, 8))
+            hi = f.bfloat16()
             w = branch._parts = hi.contiguous(), (f - hi.float()).bfloat16().contiguous()
         self.spread(sizes, lambda a, b, kind, mode: _mhc_head[(triton.cdiv(b - a, 64),)](
             s, w[0][kind if len(w[0]) > 1 else 0], w[1][kind if len(w[0]) > 1 else 0], branch.bias, head, a, b, n * C, 24, 64, 32, 128, num_warps=4, num_stages=3))

@@ -551,7 +551,8 @@ def route_all(src, routing, bias, scale):
     """All heads at once. Returns sorted slot index [H, S*8], sorted weight [H, S*8] and rows per expert [H, E]."""
     S, H, d = src.shape
     E, dev = routing.shape[1], src.device
-    hi = routing.bfloat16(); lo = (routing - hi.float()).bfloat16()
+    hi = routing.bfloat16()
+    lo = (routing - hi.float()).bfloat16()
     ids = torch.empty((H, S, 8), dtype=torch.int16, device=dev)
     val, norm = torch.empty((H, S, 8), dtype=torch.float32, device=dev), torch.empty((H, S, 1), dtype=torch.float32, device=dev)
     _route[(triton.cdiv(S, 64) * H,)](src, hi.contiguous(), lo.contiguous(), bias.contiguous(), ids, val, norm, S, float(scale), H, E, d, 64, 32, num_warps=8)
