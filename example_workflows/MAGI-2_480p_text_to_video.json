@@ -36,6 +36,7 @@
     "MAGI-2-INT4-ConvRot",
     true,
     -1,
+    -1,
     "auto"
    ]
   },

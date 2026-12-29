@@ -163,8 +163,10 @@ class HmAIMagi2Loader:
             "keep_in_ram": ("BOOLEAN", {"default": True,
                 "tooltip": "Keep the weights in RAM after sampling so the next clip starts at once. Turn off to give the RAM back after every clip."}),
         }, "optional": {
-            "vram_layers": ("INT", {"default": -1, "min": -1, "max": 40, "advanced": True,
-                "tooltip": "Layers whose experts stay in VRAM. -1 picks the number from free VRAM and clip size. Lower it if you run out of VRAM."}),
+            "vram_gb": ("INT", {"default": -1, "min": -1, "max": 256, "advanced": True,
+                "tooltip": "GiB of weights kept in VRAM while sampling. -1 picks it from free VRAM and clip size. Lower it if you run out of VRAM."}),
+            "ram_gb": ("INT", {"default": -1, "min": -1, "max": 1024, "advanced": True,
+                "tooltip": "GiB of weights kept in RAM. -1 picks it from free RAM. What does not fit is read from disk at every step, which is slow."}),
             "attention": (["auto", "sageattention", "pytorch"], {"default": "auto", "advanced": True,
                 "tooltip": "auto uses SageAttention when it is installed and PyTorch attention (slower) when it is not."}),
         }}
@@ -173,14 +175,14 @@ class HmAIMagi2Loader:
     def VALIDATE_INPUTS(cls, model=None):
         return _check_paths(model=model)
 
-    def load(self, model, keep_in_ram=True, vram_layers=-1, attention="auto"):
+    def load(self, model, keep_in_ram=True, vram_gb=-1, ram_gb=-1, attention="auto"):
         from .backend.weights import inspect_checkpoint
 
         root = _path("model", model)
         if not (root / "audio_latent_stats.safetensors").is_file():
             raise FileNotFoundError(f"Missing audio_latent_stats.safetensors in {root}")
         return ({"root": root, "files": inspect_checkpoint(root), "keep_in_ram": keep_in_ram,
-                 "vram_layers": vram_layers, "attention": attention},)
+                 "vram_gb": vram_gb, "ram_gb": ram_gb, "attention": attention},)
 
 
 class HmAIMagi2TextEncode:
