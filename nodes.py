@@ -185,6 +185,35 @@ class HmAIMagi2Loader:
                  "vram_gb": vram_gb, "ram_gb": ram_gb, "attention": attention},)
 
 
+# Generated (width, height). 720p and 512p are Sand AI's own sizes (512p is their "540p"); 480p is ours.
+SIZES = {
+    "480p": {"16:9": (848, 480), "9:16": (480, 848), "1:1": (640, 640),
+             "4:3": (736, 560), "3:4": (560, 736), "21:9": (976, 416)},
+    "512p": {"16:9": (896, 512), "9:16": (512, 896), "1:1": (720, 720),
+             "4:3": (832, 624), "3:4": (624, 832), "21:9": (1120, 480)},
+    "720p": {"16:9": (1280, 720), "9:16": (720, 1280), "1:1": (960, 960),
+             "4:3": (1120, 832), "3:4": (832, 1120), "21:9": (1472, 640)},
+}
+
+
+class HmAIMagi2Size:
+    CATEGORY = CATEGORY
+    RETURN_TYPES = ("INT", "INT")
+    RETURN_NAMES = ("width", "height")
+    FUNCTION = "pick"
+    DESCRIPTION = "Pick a resolution and an aspect ratio. Connect width and height to the Sampler, and to First Frame if you use it."
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "resolution": (list(SIZES), {"default": "480p", "tooltip": "Higher is slower and needs more VRAM."}),
+            "aspect_ratio": (list(SIZES["480p"]), {"default": "16:9"}),
+        }}
+
+    def pick(self, resolution, aspect_ratio):
+        return SIZES[resolution][aspect_ratio]
+
+
 class HmAIMagi2TextEncode:
     CATEGORY = CATEGORY
     RETURN_TYPES = ("HMAI_MAGI2_TEXT",)
@@ -399,6 +428,7 @@ class HmAIMagi2Decode:
 
 _REGISTRY = [
     (HmAIMagi2Loader, "HmAI MAGI-2 Load Model"),
+    (HmAIMagi2Size, "HmAI MAGI-2 Size"),
     (HmAIMagi2TextEncode, "HmAI MAGI-2 Text Encode"),
     (HmAIMagi2FirstFrame, "HmAI MAGI-2 First Frame"),
     (HmAIMagi2References, "HmAI MAGI-2 References"),
