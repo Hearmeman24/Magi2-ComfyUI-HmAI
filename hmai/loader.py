@@ -1,11 +1,13 @@
 """Keep MAGI-2's expert weights in page-locked RAM and copy them to the GPU before they are needed.
 
-The experts are 218 GiB of the 227 GiB model. A ring of GPU slots always holds the next ones in execution order, so the copies
-overlap attention and the dense layers, and the GPU never waits for weights once a step needs more time than its copies
-(about 4.2 s per step over PCIe 5.0 x16). Everything else stays in VRAM between steps."""
+The experts are 218 GiB of the 227 GiB model. As many layers as fit stay in VRAM while sampling. For the others, a ring of GPU
+slots always holds the next experts in execution order, so the copies overlap the computation (0.12 s per layer over PCIe 5.0
+x16). Layers that do not fit in RAM either are read from disk ahead of time in every step. Everything else stays in VRAM."""
+import errno
 import logging
 import mmap
 import os
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -25,36 +27,41 @@ LAYER = 6 * GIB + 72 * (1 << 20)  # one layer's experts with their scales
 DENSE = 8.6 * GIB                 # all other weights
 BATCH = 128                       # experts per slot
 SLOT = LAYER // 32
+PAGE, CHUNK = 4096, 1 << 26       # reads that skip the file cache need whole pages
 
 
 def free_ram():
-    """Bytes that can still be page-locked. File cache counts as free, because the kernel drops it on demand."""
+    """Bytes that can still be page-locked. File cache counts as free, because the kernel drops it on demand. Shared memory does not."""
     import psutil
     free = psutil.virtual_memory().available
     try:
         g = Path("/sys/fs/cgroup"); stat = dict(x.split() for x in (g / "memory.stat").read_text().splitlines())
-        free = min(free, int((g / "memory.max").read_text()) - int((g / "memory.current").read_text()) + int(stat["file"]))
-    except (OSError, ValueError):  # no limit, or not a cgroup v2 container
+        free = min(free, int((g / "memory.max").read_text()) - int((g / "memory.current").read_text()) + int(stat["file"]) - int(stat["shmem"]))
+    except (OSError, ValueError, KeyError):  # no limit, or not a cgroup v2 container
         pass
     return free
 
 
 def plan(tokens, device, session=None, *, ram_gib=None, vram_gib=None):
-    """Budgets for the experts. RAM comes first, because it survives between runs. Then VRAM. The rest is read from disk in every step."""
+    """Budgets for the experts. RAM beyond what VRAM leaves over keeps copies of the VRAM layers, so the next run starts at once."""
     kept = len(session.ram) * LAYER if session else 0
     ram = free_ram() + kept - 16 * GIB
     vram = w._cuda_headroom(torch.device(device)) - DENSE - 32 * SLOT - (4 + tokens * .00015) * GIB
     ram, vram = (max(0, min(have, have if want is None else want * GIB)) for have, want in ((ram, ram_gib), (vram, vram_gib)))
-    n_ram = min(36, int(ram // LAYER)); n_vram = min(36 - n_ram, int(vram // LAYER))
-    log.info("MAGI-2 experts: %d layers in RAM, %d in VRAM, %d read from disk in every step", n_ram, n_vram, 36 - n_ram - n_vram)
+    n_ram, n_vram = min(36, int(ram // LAYER)), min(36, int(vram // LAYER))
+    if n_ram + n_vram < 36:
+        n_ram = max(0, n_ram - Disk.BLOCKS)
+    log.info("MAGI-2 experts: %d of 36 layers in VRAM, %d in RAM, %d read from disk in every step", n_vram, n_ram, max(0, 36 - n_ram - n_vram))
     return w.Swap(BATCH, 4096, True, True, n_ram * LAYER / GIB, n_vram * LAYER / GIB)
 
 
 class Block:
     """One layer's four expert tensors, read straight from the checkpoint into one page-locked buffer."""
+    direct = hasattr(os, "O_DIRECT")
 
-    def __init__(self, size):
-        self.buf = mmap.mmap(-1, size)
+    def __init__(self, specs):
+        size = sum((start % PAGE + n + PAGE - 1) // PAGE * PAGE for start, n, _, _ in specs)
+        self.buf = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
         try:
             self.buf.madvise(mmap.MADV_HUGEPAGE)  # faster to fault in and to lock
         except (AttributeError, OSError):
@@ -62,33 +69,48 @@ class Block:
         self.view = torch.frombuffer(self.buf, dtype=torch.uint8)
         self.locked = False
 
-    def read(self, path, specs):
-        """specs: [(file offset, bytes, dtype, shape)] -> tensors in this buffer."""
+    def read(self, path, specs, cached=True):
+        """specs: [(file offset, bytes, dtype, shape)] -> tensors in this buffer. With cached=False the reads skip the file cache."""
         jobs, out, at = [], [], 0
         for start, size, dtype, shape in specs:
-            jobs += [(start + o, at + o, min(1 << 26, size - o)) for o in range(0, size, 1 << 26)]
-            out.append(self.view[at:at + size].view(dtype).view(shape))
-            at += size
-        mem, fd = memoryview(self.buf), os.open(path, os.O_RDONLY)
-
-        def job(j):
-            src, dst, n = j
-            while n:
-                got = os.preadv(fd, [mem[dst:dst + n]], src)
-                if got <= 0:
-                    raise OSError(f"{path} ended early")
-                src, dst, n = src + got, dst + got, n - got
-        try:
-            with ThreadPoolExecutor(16) as pool:
-                list(pool.map(job, jobs))
-        finally:
-            os.close(fd); mem.release()
+            skip = start % PAGE  # keeps the file's alignment, so both kinds of reads fill the same places
+            jobs += [(start - skip + o, at + o, min(CHUNK, skip + size - o)) for o in range(0, skip + size, CHUNK)]
+            out.append(self.view[at + skip:at + skip + size].view(dtype).view(shape))
+            at += (skip + size + PAGE - 1) // PAGE * PAGE
+        if cached or not Block.direct or not self._read(path, jobs, os.O_DIRECT):
+            self._read(path, jobs, 0)
         if not self.locked:
             err = torch.cuda.cudart().cudaHostRegister(self.view.data_ptr(), len(self.view), 0)
             if int(err):
                 raise MemoryError(f"CUDA could not lock {len(self.view) / GIB:.1f} GiB of RAM (error {int(err)}). Lower the RAM limit.")
             self.locked = True
         return out
+
+    def _read(self, path, jobs, flag):
+        """False if this disk cannot skip the file cache."""
+        fd, mem = None, memoryview(self.buf)
+
+        def job(j):
+            src, dst, n = j
+            while n > 0:
+                got = os.preadv(fd, [mem[dst:dst + ((n + PAGE - 1) // PAGE * PAGE if flag else n)]], src)
+                if got <= 0:
+                    raise OSError(f"{path} ended early")
+                src, dst, n = src + got, dst + got, n - got
+        try:
+            fd = os.open(path, os.O_RDONLY | flag)
+            with ThreadPoolExecutor(16) as pool:
+                list(pool.map(job, jobs))
+        except OSError as e:
+            if not flag or e.errno != errno.EINVAL:
+                raise
+            Block.direct = False
+            return False
+        finally:
+            if fd is not None:
+                os.close(fd)
+            mem.release()
+        return True
 
     def free(self):
         if self.locked:
@@ -121,7 +143,7 @@ class Session:
     def load(self, path, i):
         """Layer i's tensors in page-locked RAM."""
         if i not in self.ram:
-            specs = bank_specs(path, i); block = Block(sum(s[1] for s in specs))
+            specs = bank_specs(path, i); block = Block(specs)
             self.ram[i] = block, block.read(path, specs)
         return self.ram[i][1]
 
@@ -204,52 +226,95 @@ class RingReader:
             r.fill(main.record_event())  # everything that reads this slot is queued before this point
 
 
+class Disk:
+    """Layers that fit neither in VRAM nor in RAM: read again in every step, ahead of time, into page-locked buffers."""
+    BLOCKS = 2
+
+    def __init__(self, files, layers, dev):
+        self.files, self.order, self.dev, self.next = files, sorted(layers), dev, 0
+        self.pool, self.jobs = ThreadPoolExecutor(1), deque()
+        specs = [bank_specs(files[i + 1], i) for i in self.order]
+        self.blocks = [Block(max(specs, key=lambda s: sum(x[0] % PAGE + x[1] for x in s))) for _ in range(min(self.BLOCKS, len(self.order)))]
+        for b in self.blocks:
+            self._fill(b, None)
+
+    def _fill(self, block, used):
+        i = self.order[self.next % len(self.order)]; self.next += 1
+
+        def job():
+            if used is not None:
+                used.synchronize()
+            return block.read(self.files[i + 1], bank_specs(self.files[i + 1], i), cached=False)
+        self.jobs.append((i, block, self.pool.submit(job)))
+
+    def reader(self, layer):
+        i, block, job = self.jobs.popleft()
+        if i != layer:
+            raise RuntimeError("The MAGI-2 disk reader lost its place")
+        return Direct(job.result(), self.dev, lambda: self._fill(block, torch.cuda.current_stream(self.dev).record_event()))
+
+    def close(self):
+        for _, _, job in self.jobs:
+            job.cancel()
+        self.pool.shutdown(wait=True)
+        for b in self.blocks:
+            b.free()
+
+
 class Direct:
     """Batches straight from tensors in VRAM or page-locked RAM."""
     pool = None
 
-    def __init__(self, parts, dev):
-        self.parts, self.dev = parts, dev
+    def __init__(self, parts, dev, done=lambda: None):
+        self.parts, self.dev, self.done = parts, dev, done
 
     def batches(self, spans):
         for lo, hi in spans:
             p = [t[lo:hi].to(self.dev, non_blocking=True) for t in self.parts]
             yield p[:2], p[2:]
+        self.done()
 
 
 class Model(st.StreamingTransformer):
     def __init__(self, session, root, swap, device, on_layer, interrupt, cfg, *, files, slots=32):
         super().__init__(root, replace(swap, ram_cache_gb=0, vram_cache_gb=0, experts_per_batch=BATCH), device, on_layer, interrupt, cfg, files=files)
-        self.session, self.slots, self.layers, self.ring, self.pending = session, slots, {}, None, {}
+        self.session, self.slots, self.layers, self.ring, self.disk, self.pending = session, slots, {}, None, None, {}
         self.eng = kn.Fused(mode="int8", predecode=True, half=True, rows=65536, fused_route=True)
         self.dense = dense.Glue(keep16=("split",)); self.dense.st = st
         self.core = attend(m.attention_with_sinks)
         n_ram, n_vram = (round(x * GIB / LAYER) for x in (swap.ram_cache_gb, swap.vram_cache_gb))
         moe = [i for i in range(self.cfg.num_layers) if self._is_moe(i)]
         spread = lambda n, of: {of[int((j + .5) * len(of) / n)] for j in range(n)} if n else set()
-        self.in_ram = spread(min(n_ram, len(moe)), moe)
-        rest = [i for i in moe if i not in self.in_ram]
-        self.in_vram = spread(min(n_vram, len(rest)), rest)
+        self.in_vram = spread(min(n_vram, len(moe)), moe)
+        rest = [i for i in moe if i not in self.in_vram]
+        self.streamed = spread(min(n_ram, len(rest)), rest)  # copied to the GPU in every step
+        self.in_ram = self.streamed | spread(min(n_ram - len(self.streamed), len(self.in_vram)), sorted(self.in_vram))
+        self.on_disk = [i for i in rest if i not in self.streamed]
         for i in [i for i in session.ram if i not in self.in_ram]:  # a smaller limit than last time
             block, parts = session.ram.pop(i); parts.clear(); block.free()
         self.loader = ThreadPoolExecutor(1)
         for i in sorted(self.in_ram - set(session.ram)):
             self.pending[i] = self.loader.submit(session.load, files[i + 1], i)
-        if self.in_ram and not self.pending:
+        if not self.streamed & set(self.pending):
             self._arm()
+        if self.on_disk:
+            self.disk = Disk(files, self.on_disk, self._device)
 
     def _is_moe(self, i):
         s = os.stat(self.files[i + 1])
         return f"block.layers.{i}.mlp.moe_mlp.W_down.weight" in w._tensor_offsets(str(self.files[i + 1]), s.st_size, s.st_mtime_ns)
 
     def _arm(self):
-        self.ring = Ring({i: self.session.ram[i][1] for i in self.in_ram}, self._device, self.slots)
+        if self.streamed:
+            self.ring = Ring({i: self.session.ram[i][1] for i in self.streamed}, self._device, self.slots)
 
     def close(self):
         for f in self.pending.values():
             f.cancel()
         self.loader.shutdown(wait=True)
         torch.cuda.synchronize(self._device)
+        if self.disk is not None:
+            self.disk.close()
         self.layers.clear(); self.ring = None; self.eng = self.dense = None
         super().close()
         torch.cuda.empty_cache()
@@ -262,12 +327,12 @@ class Model(st.StreamingTransformer):
         for mod in layer.modules():
             if isinstance(mod, st.Projector):
                 mod.matrix.parts = [p.to(self._device) for p in mod.matrix.parts]
-        if i in self.in_vram:
-            specs = bank_specs(path, i); block = Block(sum(s[1] for s in specs))
+        if i in self.in_ram:
+            job = self.pending.pop(i, None); parts = job.result() if job else self.session.ram[i][1]
+            self._put(layer, [p.to(self._device, non_blocking=True) for p in parts] if i in self.in_vram else parts)
+        elif i in self.in_vram:
+            specs = bank_specs(path, i); block = Block(specs)
             self._put(layer, [p.to(self._device) for p in block.read(path, specs)]); block.free()
-        elif i in self.in_ram:
-            job = self.pending.pop(i, None)
-            self._put(layer, job.result() if job else self.session.ram[i][1])
         self.layers[i] = layer
         return layer
 
@@ -289,17 +354,16 @@ class Model(st.StreamingTransformer):
                     raise RuntimeError("MAGI-2 needs Triton for its residual kernel")
                 del out, res, post
             self.on_layer()
-        if self.ring is None and self.in_ram:
+        if self.ring is None:
             self._arm()
 
     def _mlp(self, i, module, x, ctx):
         def routed(moe, src, job):
-            args = self.eng, moe, self.options, self.interrupt
-            if i in self.in_ram and self.ring is not None:
-                return kn.finish(*args, self.ring.reader(i), job, torch.empty_like(src))
-            gate, down = moe.source_W_gate_up, moe.source_W_down
-            if i in self.in_ram or i in self.in_vram:
-                return kn.finish(*args, Direct([*gate.parts, *down.parts], x.device), job, torch.empty_like(src))
-            with st.BankReader(gate, down, x.device, True, staging=self._staging) as reader:
-                return kn.finish(*args, reader, job, torch.empty_like(src))
+            if i in self.on_disk:
+                reader = self.disk.reader(i)
+            elif i in self.streamed and self.ring is not None:
+                reader = self.ring.reader(i)
+            else:
+                reader = Direct([*moe.source_W_gate_up.parts, *moe.source_W_down.parts], x.device)
+            return kn.finish(self.eng, moe, self.options, self.interrupt, reader, job, torch.empty_like(src))
         return self.dense.mlp(self.eng, routed, module, x, ctx)

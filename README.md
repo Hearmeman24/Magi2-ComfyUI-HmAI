@@ -6,7 +6,7 @@
 
 On Runpod, open port 3000 and install the **MAGI-2 (alpha)** tile. Pick an RTX PRO 6000 with about 256 GB of RAM.
 
-Runs [MAGI-2](https://huggingface.co/sand-ai/MAGI-2), Sand AI's 482B audio-video model, on one 96 GB GPU, with custom kernels and a loader that keeps the experts in RAM.
+Runs [MAGI-2](https://huggingface.co/sand-ai/MAGI-2), Sand AI's 482B audio-video model, on one GPU, 1.8 to 2.3 times as fast as the best code we found (December 2026).
 
 > **Non-commercial use only.** This pack is modified from MAGI-2 and is released under the [MAGI Model Community License v1.0](LICENSE), including its Acceptable Use Policy. The model files have the same license.
 
@@ -14,14 +14,34 @@ Runs [MAGI-2](https://huggingface.co/sand-ai/MAGI-2), Sand AI's 482B audio-video
 
 ## Speed
 
-RTX PRO 6000 Blackwell (96 GB), INT4-ConvRot, 848 x 480, 5 s at 12.5 fps, inside ComfyUI:
+INT4-ConvRot weights, 5 s clips with sound, measured in ComfyUI. Seconds per step (a clip has 16):
 
-| | Seconds per step |
-| --- | ---: |
-| ComfyUI-MAGI2Wrapper + PRO 6000 patch + SageAttention | 13.7 |
-| **This pack** | **6.0** |
+| | 848 x 480, 12.5 fps | 896 x 512, 25 fps |
+| --- | ---: | ---: |
+| RTX PRO 6000 (96 GB), ComfyUI-MAGI2Wrapper + PRO 6000 patch + SageAttention | 13.7 | 28.7 * |
+| **RTX PRO 6000 (96 GB), this pack** | **6.0** | **15.8** |
 
-A full 16-step clip took 104 s with the weights already in RAM and 186 s in a fresh ComfyUI. Sampling peaked at 23 GB of VRAM and kept 219 GiB of weights in RAM (tested in a container with 264 GiB).
+\* Same code, measured outside ComfyUI.
+
+A 16-step 480p clip takes 105 s, or 145 s in a fresh ComfyUI.
+
+Quality is the same: on identical inputs, one step differs from full 16-bit math by 3.3% (video) and 2.5% (sound). For the older code it is 3.4% and 2.5%.
+
+What makes it faster:
+
+- INT8 kernels that gather, multiply, activate and route the 4-bit experts in two passes
+- Expert weights are copied to the GPU ahead of time, while other layers compute
+- Fused INT8 kernels for attention inputs and outputs, dense layers, routing and residuals
+
+## Memory
+
+The experts are 219 GiB. They fill free VRAM first, then RAM. What is left is read from disk in every step, so RAM decides the speed:
+
+| Card | RAM | VRAM used | Seconds per step, 480p |
+| --- | ---: | ---: | ---: |
+| RTX PRO 6000 | 192 GB or more | 87 GB | 6.0 |
+| RTX PRO 6000 limited to 32 GB of VRAM | 256 GB | 26 GB | 6.0 |
+| RTX 5090 | 64 GB, 7 GB/s SSD | 29 GB | 27 |
 
 ## Install
 
@@ -58,7 +78,6 @@ Restart ComfyUI and open a workflow from [`example_workflows`](example_workflows
 
 - **Known problem:** with a first frame or reference images, the last few frames can jump to that image and look burnt. Cut them off for now.
 - Only the INT4-ConvRot weights are supported.
-- Plan for about 256 GB of RAM or more. What does not fit in RAM or VRAM is read from disk at every step, which is slower (not measured).
 - The weights stay in RAM between clips. ComfyUI's **Unload Models** button releases them, and so does turning off `keep_in_ram` in **Load Model**, after each clip.
 - Memory settings are automatic. `vram_gb` and `ram_gb` in **Load Model** override them.
 
